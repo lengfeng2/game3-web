@@ -27,6 +27,11 @@
       <button class="pause-btn" @click="togglePause">⏸️</button>
     </div>
     
+    <div class="combo-popup" v-if="showComboPopup && currentCombo > 2">
+      <span class="combo-text">{{ currentCombo }}x</span>
+      <span class="combo-label">连击!</span>
+    </div>
+    
     <div class="pause-overlay" v-if="gameStore.gameState === 'paused'">
       <div class="pause-menu">
         <h2>游戏暂停</h2>
@@ -41,7 +46,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch } from 'vue'
-import { Application, Container, Graphics, Text, TextStyle, Sprite, Texture } from 'pixi.js'
+import { Application, Container, Graphics, Text, TextStyle, Sprite, Texture, FillStyle } from 'pixi.js'
 import { useGameStore } from '../store'
 
 const gameStore = useGameStore()
@@ -66,8 +71,14 @@ let animationFrameId: number | null = null
 let spawnTimer: number = 0
 let spawnInterval: number = 1500
 let comboTimer: number = 0
-let comboTimeout: number = 1000
+let comboTimeout: number = 1500
 let timerInterval: number | null = null
+
+const showComboPopup = ref(false)
+const currentCombo = ref(0)
+let comboPopupTimer: number | null = null
+
+let audioContext: AudioContext | null = null
 
 interface GameFruit {
   sprite: Sprite
@@ -76,6 +87,7 @@ interface GameFruit {
   rotationSpeed: number
   isBomb: boolean
   isSliced: boolean
+  color: number
   leftHalf: Sprite | null
   rightHalf: Sprite | null
 }
@@ -84,6 +96,76 @@ let activeFruits: GameFruit[] = []
 
 const fruitColors = [0xff6b6b, 0xffd93d, 0x6bcb77, 0x4d96ff, 0xff9f43, 0xff6f91]
 const bombColor = 0x2c3e50
+
+function initAudio() {
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
+  }
+  if (audioContext.state === 'suspended') {
+    audioContext.resume()
+  }
+}
+
+function playSliceSound() {
+  if (!audioContext) return
+  
+  const oscillator = audioContext.createOscillator()
+  const gainNode = audioContext.createGain()
+  
+  oscillator.connect(gainNode)
+  gainNode.connect(audioContext.destination)
+  
+  oscillator.type = 'sine'
+  oscillator.frequency.setValueAtTime(800, audioContext.currentTime)
+  oscillator.frequency.exponentialRampToValueAtTime(400, audioContext.currentTime + 0.1)
+  
+  gainNode.gain.setValueAtTime(0.3, audioContext.currentTime)
+  gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.15)
+  
+  oscillator.start(audioContext.currentTime)
+  oscillator.stop(audioContext.currentTime + 0.15)
+}
+
+function playBombSound() {
+  if (!audioContext) return
+  
+  const oscillator = audioContext.createOscillator()
+  const gainNode = audioContext.createGain()
+  
+  oscillator.connect(gainNode)
+  gainNode.connect(audioContext.destination)
+  
+  oscillator.type = 'sawtooth'
+  oscillator.frequency.setValueAtTime(150, audioContext.currentTime)
+  oscillator.frequency.exponentialRampToValueAtTime(30, audioContext.currentTime + 0.3)
+  
+  gainNode.gain.setValueAtTime(0.4, audioContext.currentTime)
+  gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.4)
+  
+  oscillator.start(audioContext.currentTime)
+  oscillator.stop(audioContext.currentTime + 0.4)
+}
+
+function playComboSound(combo: number) {
+  if (!audioContext) return
+  
+  const oscillator = audioContext.createOscillator()
+  const gainNode = audioContext.createGain()
+  
+  oscillator.connect(gainNode)
+  gainNode.connect(audioContext.destination)
+  
+  oscillator.type = 'sine'
+  const baseFreq = 400 + Math.min(combo * 50, 400)
+  oscillator.frequency.setValueAtTime(baseFreq, audioContext.currentTime)
+  oscillator.frequency.exponentialRampToValueAtTime(baseFreq * 1.5, audioContext.currentTime + 0.05)
+  
+  gainNode.gain.setValueAtTime(0.2, audioContext.currentTime)
+  gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.1)
+  
+  oscillator.start(audioContext.currentTime)
+  oscillator.stop(audioContext.currentTime + 0.1)
+}
 
 function createFruitTexture(color: number): Texture {
   const graphics = new Graphics()
@@ -97,6 +179,20 @@ function createBombTexture(): Texture {
   graphics.circle(50, 50, 45).fill(bombColor)
   graphics.rect(45, 5, 10, 20).fill(0xf39c12)
   graphics.circle(50, 5, 8).fill(0xe74c3c)
+  return app?.renderer.generateTexture(graphics) || Texture.EMPTY
+}
+
+function createHalfFruitTexture(color: number, isLeft: boolean): Texture {
+  const graphics = new Graphics()
+  
+  if (isLeft) {
+    graphics.arc(50, 50, 45, Math.PI / 2, -Math.PI / 2).fill(color)
+  } else {
+    graphics.arc(50, 50, 45, -Math.PI / 2, Math.PI / 2).fill(color)
+  }
+  
+  graphics.ellipse(50, 15, 15, 10).fill(0x27ae60)
+  
   return app?.renderer.generateTexture(graphics) || Texture.EMPTY
 }
 
@@ -134,6 +230,9 @@ function setupEventListeners() {
   
   const onPointerDown = (e: Event) => {
     if (gameStore.gameState !== 'playing') return
+    
+    initAudio()
+    
     isPointerDown = true
     
     const pointerEvent = e as PointerEvent | TouchEvent
@@ -228,6 +327,7 @@ function spawnFruit() {
     rotationSpeed,
     isBomb,
     isSliced: false,
+    color,
     leftHalf: null,
     rightHalf: null
   }
@@ -289,22 +389,53 @@ function lineCircleIntersect(
   return (t1 >= 0 && t1 <= 1) || (t2 >= 0 && t2 <= 1)
 }
 
+function showComboEffect(combo: number, x: number, y: number) {
+  currentCombo.value = combo
+  showComboPopup.value = true
+  
+  if (comboPopupTimer) {
+    clearTimeout(comboPopupTimer)
+  }
+  
+  comboPopupTimer = window.setTimeout(() => {
+    showComboPopup.value = false
+  }, 800)
+}
+
 function sliceFruit(fruit: GameFruit, sliceAngle: number) {
   if (fruit.isSliced) return
   
   fruit.isSliced = true
   
+  const fruitX = fruit.sprite.x
+  const fruitY = fruit.sprite.y
+  
   if (fruit.isBomb) {
     gameStore.incrementBombsHit()
     gameStore.loseLife()
     gameStore.resetCombo()
-    createExplosionEffect(fruit.sprite.x, fruit.sprite.y)
+    createExplosionEffect(fruitX, fruitY)
+    playBombSound()
   } else {
     gameStore.incrementFruitsSliced()
     gameStore.incrementCombo()
-    gameStore.addScore(10)
-    createSliceEffect(fruit.sprite.x, fruit.sprite.y)
+    
+    const currentComboValue = gameStore.combo
+    const baseScore = 10
+    const comboMultiplier = Math.max(1, currentComboValue)
+    gameStore.addScore(baseScore * comboMultiplier)
+    
+    createSliceEffect(fruitX, fruitY)
     createSlicedHalves(fruit, sliceAngle)
+    
+    playSliceSound()
+    
+    if (currentComboValue > 2) {
+      showComboEffect(currentComboValue, fruitX, fruitY)
+      playComboSound(currentComboValue)
+    }
+    
+    comboTimer = 0
   }
   
   if (fruits) {
@@ -316,20 +447,18 @@ function sliceFruit(fruit: GameFruit, sliceAngle: number) {
 function createSlicedHalves(fruit: GameFruit, sliceAngle: number) {
   if (!app || !effects) return
   
-  const texture = fruit.sprite.texture
-  
-  const leftTexture = texture.clone()
-  const rightTexture = texture.clone()
+  const leftTexture = createHalfFruitTexture(fruit.color, true)
+  const rightTexture = createHalfFruitTexture(fruit.color, false)
   
   const leftHalf = new Sprite(leftTexture)
   const rightHalf = new Sprite(rightTexture)
   
   leftHalf.anchor.set(0.5)
   rightHalf.anchor.set(0.5)
-  leftHalf.width = fruit.sprite.width / 2
-  leftHalf.height = fruit.sprite.height
-  rightHalf.width = fruit.sprite.width / 2
-  rightHalf.height = fruit.sprite.height
+  leftHalf.width = 40
+  leftHalf.height = 80
+  rightHalf.width = 40
+  rightHalf.height = 80
   
   const x = fruit.sprite.x
   const y = fruit.sprite.y
@@ -387,19 +516,22 @@ function createSlicedHalves(fruit: GameFruit, sliceAngle: number) {
 function createSliceEffect(x: number, y: number) {
   if (!app || !effects) return
   
-  const particleCount = 8
+  const particleCount = 12
   
   for (let i = 0; i < particleCount; i++) {
     const graphics = new Graphics()
-    graphics.circle(0, 0, 5).fill(0xff6b6b).alpha = 0.8
+    const colors = [0xff6b6b, 0xffd93d, 0xffffff]
+    const color = colors[Math.floor(Math.random() * colors.length)]
+    const radius = Math.random() * 4 + 2
+    graphics.circle(0, 0, radius).fill(color).alpha = 0.9
     
     const particle = new Sprite(app.renderer.generateTexture(graphics))
     particle.anchor.set(0.5)
     particle.x = x
     particle.y = y
     
-    const angle = (Math.PI * 2 * i) / particleCount
-    const speed = Math.random() * 3 + 2
+    const angle = (Math.PI * 2 * i) / particleCount + Math.random() * 0.3
+    const speed = Math.random() * 5 + 3
     const velocityX = Math.cos(angle) * speed
     const velocityY = Math.sin(angle) * speed
     
@@ -410,7 +542,7 @@ function createSliceEffect(x: number, y: number) {
     const animateParticle = () => {
       const elapsed = Date.now() - startTime
       
-      if (elapsed > 500) {
+      if (elapsed > 600) {
         if (effects) {
           effects.removeChild(particle)
         }
@@ -419,9 +551,9 @@ function createSliceEffect(x: number, y: number) {
       }
       
       particle.x += velocityX
-      particle.y += velocityY
-      particle.alpha = 1 - elapsed / 500
-      particle.scale.set(1 + elapsed / 500)
+      particle.y += velocityY + 0.3
+      particle.alpha = 1 - elapsed / 600
+      particle.scale.set(1 + elapsed / 800)
       
       requestAnimationFrame(animateParticle)
     }
@@ -433,13 +565,13 @@ function createSliceEffect(x: number, y: number) {
 function createExplosionEffect(x: number, y: number) {
   if (!app || !effects) return
   
-  const particleCount = 20
+  const particleCount = 30
   
   for (let i = 0; i < particleCount; i++) {
     const graphics = new Graphics()
-    const colors = [0xff4444, 0xffaa00, 0xffffff, 0x666666]
-    const radius = Math.random() * 10 + 5
-    graphics.circle(0, 0, radius).fill(colors[Math.floor(Math.random() * colors.length)]).alpha = 0.9
+    const colors = [0xff4444, 0xffaa00, 0xffffff, 0x666666, 0xff0000]
+    const radius = Math.random() * 12 + 5
+    graphics.circle(0, 0, radius).fill(colors[Math.floor(Math.random() * colors.length)]).alpha = 0.95
     
     const particle = new Sprite(app.renderer.generateTexture(graphics))
     particle.anchor.set(0.5)
@@ -447,7 +579,7 @@ function createExplosionEffect(x: number, y: number) {
     particle.y = y
     
     const angle = (Math.PI * 2 * i) / particleCount + Math.random() * 0.5
-    const speed = Math.random() * 8 + 4
+    const speed = Math.random() * 10 + 5
     const velocityX = Math.cos(angle) * speed
     const velocityY = Math.sin(angle) * speed
     
@@ -458,7 +590,7 @@ function createExplosionEffect(x: number, y: number) {
     const animateParticle = () => {
       const elapsed = Date.now() - startTime
       
-      if (elapsed > 800) {
+      if (elapsed > 1000) {
         if (effects) {
           effects.removeChild(particle)
         }
@@ -467,9 +599,9 @@ function createExplosionEffect(x: number, y: number) {
       }
       
       particle.x += velocityX
-      particle.y += velocityY + 0.5
-      particle.alpha = 1 - elapsed / 800
-      particle.scale.set(1 + elapsed / 400)
+      particle.y += velocityY + 0.8
+      particle.alpha = 1 - elapsed / 1000
+      particle.scale.set(1 + elapsed / 500)
       
       requestAnimationFrame(animateParticle)
     }
@@ -604,6 +736,11 @@ watch(
 function cleanup() {
   stopTimer()
   
+  if (comboPopupTimer) {
+    clearTimeout(comboPopupTimer)
+    comboPopupTimer = null
+  }
+  
   if (animationFrameId) {
     cancelAnimationFrame(animationFrameId)
     animationFrameId = null
@@ -632,6 +769,11 @@ onUnmounted(() => {
   if (app) {
     app.destroy(true)
     app = null
+  }
+  
+  if (audioContext) {
+    audioContext.close()
+    audioContext = null
   }
 })
 </script>
@@ -726,6 +868,49 @@ onUnmounted(() => {
 .pause-btn:hover {
   background: rgba(255, 255, 255, 0.2);
   transform: scale(1.1);
+}
+
+.combo-popup {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 50;
+  animation: comboPopup 0.8s ease-out forwards;
+}
+
+.combo-text {
+  font-size: 72px;
+  font-weight: bold;
+  color: #ff6b6b;
+  text-shadow: 0 0 20px rgba(255, 107, 107, 0.8), 0 4px 8px rgba(0, 0, 0, 0.5);
+  display: block;
+}
+
+.combo-label {
+  font-size: 28px;
+  color: #ffd93d;
+  text-shadow: 0 0 10px rgba(255, 217, 61, 0.6);
+  display: block;
+}
+
+@keyframes comboPopup {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.2);
+  }
+  40% {
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -70%) scale(1.3);
+  }
 }
 
 .pause-overlay {
